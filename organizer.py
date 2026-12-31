@@ -63,32 +63,107 @@ def organize_directory(
                 print(f"[DRY-RUN] {item.name} -> {category}/")
             else:
                 dest_folder.mkdir(exist_ok=True)
-                # Aynı isimde dosya varsa üzerine yazmamak için numara ekle
                 counter = 1
                 while dest_path.exists():
                     dest_path = dest_folder / f"{item.stem}_{counter}{item.suffix}"
                     counter += 1
+
                 shutil.move(str(item), str(dest_path))
-                print(f"Taşındı: {item.name} -> {dest_path.relative_to(target_dir)}")
+                transactions.append(
+                    {
+                        "original": str(item.relative_to(target_dir)),
+                        "moved_to": str(dest_path.relative_to(target_dir)),
+                    }
+                )
+                print(f"Moved: {item.name} -> {dest_path.relative_to(target_dir)}")
             moved_count += 1
+
+    if transactions and not dry_run:
+        history_file = target_dir / HISTORY_FILENAME
+        history_data = []
+        if history_file.exists():
+            try:
+                history_data = json.loads(history_file.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                history_data = []
+
+        history_data.append(
+            {
+                "timestamp": datetime.now().isoformat(timespec="seconds"),
+                "moves": transactions,
+            }
+        )
+        history_file.write_text(json.dumps(history_data, indent=2), encoding="utf-8")
 
     return moved_count
 
 
-def main():
+def undo_last_operation(target_dir: Path) -> int:
+    history_file = target_dir / HISTORY_FILENAME
+    if not history_file.exists():
+        print("No history log found to undo.")
+        return 0
+
+    history_data = json.loads(history_file.read_text(encoding="utf-8"))
+    if not history_data:
+        print("History log is empty.")
+        return 0
+
+    last_batch = history_data.pop()
+    restored_count = 0
+
+    for record in reversed(last_batch.get("moves", [])):
+        current_path = target_dir / record["moved_to"]
+        original_path = target_dir / record["original"]
+
+        if current_path.exists():
+            shutil.move(str(current_path), str(original_path))
+            print(f"Restored: {record['moved_to']} -> {record['original']}")
+            restored_count += 1
+
+            parent_dir = current_path.parent
+            if parent_dir != target_dir and not any(parent_dir.iterdir()):
+                parent_dir.rmdir()
+
+    if history_data:
+        history_file.write_text(json.dumps(history_data, indent=2), encoding="utf-8")
+    else:
+        history_file.unlink()
+
+    return restored_count
+
+
+def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Dağınık klasörlerdeki dosyaları türlerine göre alt klasörlere ayırır."
+        description="Organize cluttered directories by file type with rollback support."
     )
-    parser.add_argument("path", help="Düzenlenecek klasörün yolu")
+    parser.add_argument("path", help="Target directory path to organize")
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Dosyaları taşımadan önce ne yapılacağını simüle eder",
+        help="Preview file movements without modifying disk",
+    )
+    parser.add_argument(
+        "--undo",
+        action="store_true",
+        help="Revert the most recent organization batch in the target directory",
+    )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="Path to a custom JSON category mapping file",
     )
     args = parser.parse_args()
+    target = Path(args.path)
 
-    count = organize_directory(Path(args.path), dry_run=args.dry_run)
-    print(f"\nİşlem tamamlandı. Toplam etkilenen dosya: {count}")
+    if args.undo:
+        restored = undo_last_operation(target)
+        print(f"\nUndo complete. Restored files: {restored}")
+    else:
+        categories = load_categories(args.config)
+        count = organize_directory(target, dry_run=args.dry_run, categories=categories)
+        print(f"\nDone. Total files processed: {count}")
 
 
 if __name__ == "__main__":
