@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "smart-file-organizer"
+version = "0.2.0"
+description = "A zero-dependency Python CLI utility to organize cluttered directories with rollback support."
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [
+  {name = "Mehmet Yusuf Özden"}
+]
+keywords = ["cli", "file-organizer", "automation", "productivity"]
+
+[project.scripts]
+smart-organize = "organizer:main"
