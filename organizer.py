@@ -1,32 +1,61 @@
 import argparse
+import json
 import shutil
+from datetime import datetime
 from pathlib import Path
+from typing import Dict, Set
 
-FILE_CATEGORIES = {
-    "Images": {".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg"},
-    "Documents": {".pdf", ".docx", ".doc", ".txt", ".xlsx", ".pptx", ".md"},
-    "Archives": {".zip", ".rar", ".7z", ".tar", ".gz"},
-    "Audio_Video": {".mp3", ".wav", ".mp4", ".mkv", ".mov"},
-    "Code": {".py", ".js", ".ts", ".html", ".css", ".json", ".yaml"},
+DEFAULT_CATEGORIES: Dict[str, Set[str]] = {
+    "Images": {".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg", ".bmp", ".ico"},
+    "Documents": {".pdf", ".docx", ".doc", ".txt", ".xlsx", ".pptx", ".md", ".csv"},
+    "Archives": {".zip", ".rar", ".7z", ".tar", ".gz", ".bz2"},
+    "Audio_Video": {".mp3", ".wav", ".flac", ".mp4", ".mkv", ".mov", ".avi"},
+    "Code": {".py", ".js", ".ts", ".html", ".css", ".json", ".yaml", ".yml", ".sh"},
+    "Executables": {".exe", ".msi", ".dmg", ".deb", ".apk"},
 }
 
+HISTORY_FILENAME = ".organizer_history.json"
 
-def get_category(extension: str) -> str:
+
+def load_categories(config_path: Path | None = None) -> Dict[str, Set[str]]:
+    if not config_path:
+        return DEFAULT_CATEGORIES
+
+    if not config_path.exists():
+        raise FileNotFoundError(f"Config file not found: {config_path}")
+
+    with config_path.open("r", encoding="utf-8") as f:
+        raw_data = json.load(f)
+
+    return {
+        category: {ext.lower() if ext.startswith(".") else f".{ext.lower()}" for ext in exts}
+        for category, exts in raw_data.items()
+    }
+
+
+def get_category(extension: str, categories: Dict[str, Set[str]]) -> str:
     ext = extension.lower()
-    for category, extensions in FILE_CATEGORIES.items():
+    for category, extensions in categories.items():
         if ext in extensions:
             return category
     return "Others"
 
 
-def organize_directory(target_dir: Path, dry_run: bool = False) -> int:
+def organize_directory(
+    target_dir: Path,
+    dry_run: bool = False,
+    categories: Dict[str, Set[str]] | None = None,
+) -> int:
     if not target_dir.exists() or not target_dir.is_dir():
-        raise ValueError(f"Geçersiz klasör yolu: {target_dir}")
+        raise ValueError(f"Invalid directory path: {target_dir}")
 
+    active_categories = categories or DEFAULT_CATEGORIES
+    transactions = []
     moved_count = 0
-    for item in target_dir.iterdir():
+
+    for item in sorted(target_dir.iterdir()):
         if item.is_file() and not item.name.startswith("."):
-            category = get_category(item.suffix)
+            category = get_category(item.suffix, active_categories)
             dest_folder = target_dir / category
             dest_path = dest_folder / item.name
 
