@@ -1,10 +1,25 @@
 import errno
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 import organizer
+
+
+def lock_files(monkeypatch: pytest.MonkeyPatch, *locked: str) -> None:
+    """Make os.rename fail for the given file names, like a file open in another program."""
+    real_rename = os.rename
+
+    def rename(src: str, dst: str) -> None:
+        if os.path.basename(src) in locked:
+            raise PermissionError(errno.EACCES, "File is in use")
+        real_rename(src, dst)
+
+    monkeypatch.setattr(organizer.os, "rename", rename)
 
 
 class TestGetCategoryAndIndex:
@@ -237,8 +252,87 @@ class TestOrganizeDirectory:
         assert organizer.undo_last_operation(tmp_path, quiet=True, use_color=False) == total_files
         assert len(list(tmp_path.iterdir())) == total_files
 
+    def test_locked_file_is_skipped_and_the_rest_can_be_undone(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        for name in ("a.txt", "b.pdf", "c.zip", "locked.mp3"):
+            (tmp_path / name).write_text(name, encoding="utf-8")
+        skipped: list[tuple[str, str]] = []
+
+        with monkeypatch.context() as patch:
+            lock_files(patch, "b.pdf", "locked.mp3")
+            moved = organizer.organize_directory(tmp_path, quiet=True, skipped=skipped)
+
+        assert moved == 2
+        assert skipped == [("b.pdf", "File is in use"), ("locked.mp3", "File is in use")]
+        assert "Skipped: b.pdf (File is in use)" in capsys.readouterr().out
+        assert (tmp_path / "b.pdf").exists()
+        assert (tmp_path / "Archives" / "c.zip").exists()
+        assert not (tmp_path / "Audio_Video").exists()
+
+        assert organizer.undo_last_operation(tmp_path) == 2
+        assert sorted(p.name for p in tmp_path.iterdir()) == [
+            "a.txt",
+            "b.pdf",
+            "c.zip",
+            "locked.mp3",
+        ]
+
+    def test_interrupted_run_still_records_completed_moves(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        (tmp_path / "a.txt").write_text("a", encoding="utf-8")
+        (tmp_path / "b.txt").write_text("b", encoding="utf-8")
+        real_move = organizer._fast_move
+
+        def interrupt_on_b(src: str, dst: str) -> None:
+            if os.path.basename(src) == "b.txt":
+                raise KeyboardInterrupt
+            real_move(src, dst)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(organizer, "_fast_move", interrupt_on_b)
+            with pytest.raises(KeyboardInterrupt):
+                organizer.organize_directory(tmp_path)
+
+        assert organizer.undo_last_operation(tmp_path) == 1
+        assert (tmp_path / "a.txt").exists()
+
+    def test_names_differing_only_by_case_never_overwrite(self, tmp_path: Path) -> None:
+        images_dir = tmp_path / "Images"
+        images_dir.mkdir()
+        (images_dir / "Photo.JPG").write_text("old", encoding="utf-8")
+        (tmp_path / "photo.jpg").write_text("new", encoding="utf-8")
+        skipped: list[tuple[str, str]] = []
+
+        assert organizer.organize_directory(tmp_path, skipped=skipped) == 1
+
+        assert skipped == []
+        assert sorted(p.read_text(encoding="utf-8") for p in images_dir.iterdir()) == [
+            "new",
+            "old",
+        ]
+
 
 class TestUndoLastOperation:
+    def test_undo_keeps_locked_files_in_history_for_retry(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        (tmp_path / "a.txt").write_text("a", encoding="utf-8")
+        (tmp_path / "b.txt").write_text("b", encoding="utf-8")
+        organizer.organize_directory(tmp_path)
+        skipped: list[tuple[str, str]] = []
+
+        with monkeypatch.context() as patch:
+            lock_files(patch, "b.txt")
+            assert organizer.undo_last_operation(tmp_path, skipped=skipped) == 1
+        assert skipped == [("Documents/b.txt", "File is in use")]
+        assert (tmp_path / "a.txt").exists()
+
+        assert organizer.undo_last_operation(tmp_path) == 1
+        assert (tmp_path / "b.txt").exists()
+        assert not (tmp_path / organizer.HISTORY_FILENAME).exists()
+
     def test_undo_restores_files_and_cleans_empty_dirs(self, tmp_path: Path) -> None:
         (tmp_path / "a.jpg").write_text("img", encoding="utf-8")
         (tmp_path / "b.txt").write_text("doc", encoding="utf-8")
@@ -410,6 +504,26 @@ class TestCLIAndStyling:
         )
         assert exit_code == 1
         assert "Error: Config file not found" in capsys.readouterr().err
+
+    def test_cli_returns_nonzero_when_files_are_skipped(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        (tmp_path / "a.txt").write_text("a", encoding="utf-8")
+        lock_files(monkeypatch, "a.txt")
+        assert organizer.main([str(tmp_path)]) == 1
+
+    def test_cli_output_survives_legacy_console_encoding(self, tmp_path: Path) -> None:
+        (tmp_path / "ışık 🎉.txt").write_text("a", encoding="utf-8")
+        result = subprocess.run(
+            [sys.executable, organizer.__file__, str(tmp_path)],
+            capture_output=True,
+            env={**os.environ, "PYTHONIOENCODING": "cp1254"},
+        )
+        output = result.stdout.decode("cp1254")
+
+        assert result.returncode == 0, result.stderr
+        assert "> ışık ?.txt -> * Documents/ışık ?.txt" in output
+        assert "+ Organized files: 1" in output
 
     def test_cli_version_flag(self, capsys: pytest.CaptureFixture[str]) -> None:
         with pytest.raises(SystemExit) as exc_info:

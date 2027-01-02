@@ -1,4 +1,5 @@
 import argparse
+import codecs
 import errno
 import json
 import os
@@ -26,6 +27,39 @@ DEFAULT_CATEGORIES: dict[str, set[str]] = {
 }
 
 HISTORY_FILENAME = ".organizer_history.json"
+
+# ASCII stand-ins for decorative symbols that legacy consoles (e.g. cp1254) cannot encode.
+_ASCII_FALLBACKS: dict[str, str] = {
+    "─": "-",
+    "█": "#",
+    "░": ".",
+    "→": "->",
+    "↳": ">",
+    "↩": "<",
+    "·": "-",
+    "µ": "u",
+    "—": "-",
+    "✓": "+",
+    "✖": "x",
+    **dict.fromkeys("✦◎▣▤▧▶⌘◆○▪", "*"),
+}
+
+
+def _ascii_fallback(exc: UnicodeError) -> tuple[str, int]:
+    if not isinstance(exc, UnicodeEncodeError):
+        raise exc
+    chars = exc.object[exc.start : exc.end]
+    return "".join(_ASCII_FALLBACKS.get(char, "?") for char in chars), exc.end
+
+
+codecs.register_error("organizer_ascii", _ascii_fallback)
+
+
+def _make_stream_encodable(stream: object) -> None:
+    """Keep the stream's own encoding, but never crash on characters it cannot represent."""
+    reconfigure = getattr(stream, "reconfigure", None)
+    if reconfigure is not None:
+        reconfigure(errors="organizer_ascii")
 
 
 class _Theme:
@@ -128,9 +162,14 @@ def _render_summary(
     dry_run: bool,
     *,
     include_top_rule: bool = True,
+    skipped: int = 0,
 ) -> str:
     rule = theme.paint("─" * 58, theme.DIM)
     duration_str = theme.paint(_format_duration(elapsed), theme.BOLD, theme.BRIGHT_CYAN)
+
+    if total == 0 and skipped:
+        label = theme.paint(f"{action_label}: 0", theme.BOLD)
+        return f"{rule}\n{label} · {_render_skipped_count(theme, skipped)} · {duration_str}"
 
     if total == 0:
         empty_msg = theme.paint("✓ Nothing to process — directory is already tidy.", theme.DIM)
@@ -161,8 +200,20 @@ def _render_summary(
     status_color = theme.BRIGHT_YELLOW if dry_run else theme.BRIGHT_GREEN
     status_icon = "◎" if dry_run else "✓"
     summary_text = theme.paint(f"{status_icon} {action_label}: {total}", theme.BOLD, status_color)
-    lines.append(f"{summary_text}  {theme.paint('in', theme.DIM)} {duration_str}")
+    skipped_text = f" · {_render_skipped_count(theme, skipped)}" if skipped else ""
+    lines.append(
+        f"{summary_text}{skipped_text}  {theme.paint('in', theme.DIM)} {duration_str}"
+    )
     return "\n".join(lines)
+
+
+def _render_skipped_count(theme: _Theme, skipped: int) -> str:
+    return theme.paint(f"Skipped: {skipped}", theme.BOLD, theme.BRIGHT_RED)
+
+
+def _render_skipped_files(theme: _Theme, skipped: list[tuple[str, str]]) -> str:
+    mark = theme.paint("✖", theme.BRIGHT_RED)
+    return "\n".join(f"  {mark} Skipped: {name} ({reason})" for name, reason in skipped)
 
 
 def _validate_directory(target_dir: Path) -> None:
@@ -181,29 +232,60 @@ def _fast_move(src: str | Path, dst: str | Path) -> None:
             raise
 
 
+def _remove_empty_dirs(folders: set[str]) -> None:
+    for folder in folders:
+        try:
+            os.rmdir(folder)
+        except OSError:
+            pass
+
+
 def _scan_dir_names(folder: Path) -> set[str]:
     if not folder.exists():
         return set()
     try:
         with os.scandir(folder) as it:
-            return {entry.name for entry in it}
+            return {os.path.normcase(entry.name) for entry in it}
     except OSError:
         return set()
 
 
-def _resolve_unique_name(filename: str, existing_names: set[str]) -> str:
-    if filename not in existing_names:
-        existing_names.add(filename)
-        return filename
+def _resolve_unique_name(filename: str, existing_names: set[str], folder: str) -> str:
+    """Reserve a name that is free both in the cache and on disk.
 
+    The disk check also catches names that differ only by case on case-insensitive
+    filesystems, where os.rename would fail (Windows) or overwrite the file (macOS).
+    """
     stem, suffix = os.path.splitext(filename)
+    candidate = filename
     counter = 1
-    while True:
+    while os.path.normcase(candidate) in existing_names or os.path.lexists(
+        os.path.join(folder, candidate)
+    ):
         candidate = f"{stem}_{counter}{suffix}"
-        if candidate not in existing_names:
-            existing_names.add(candidate)
-            return candidate
         counter += 1
+    existing_names.add(os.path.normcase(candidate))
+    return candidate
+
+
+def _append_history(target_dir: Path, transactions: list[dict[str, str]]) -> None:
+    history_file = target_dir / HISTORY_FILENAME
+    history_data: list[dict[str, object]] = []
+    if history_file.exists():
+        try:
+            loaded = json.loads(history_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, list):
+                history_data = loaded
+        except json.JSONDecodeError:
+            history_data = []
+
+    history_data.append(
+        {
+            "timestamp": datetime.now().isoformat(timespec="seconds"),
+            "moves": transactions,
+        }
+    )
+    history_file.write_text(json.dumps(history_data, indent=2), encoding="utf-8")
 
 
 def build_extension_index(categories: dict[str, set[str]]) -> dict[str, str]:
@@ -277,8 +359,15 @@ def organize_directory(
     *,
     quiet: bool = False,
     use_color: bool | None = None,
+    skipped: list[tuple[str, str]] | None = None,
 ) -> int:
+    """Move files into category folders and return how many were moved.
+
+    Files that cannot be moved (e.g. open in another program) are left in place and
+    appended to ``skipped`` as ``(name, reason)`` pairs.
+    """
     _validate_directory(target_dir)
+    skipped = [] if skipped is None else skipped
 
     start = time.perf_counter()
     theme = _Theme(_should_use_color(use_color))
@@ -312,59 +401,52 @@ def organize_directory(
 
     target_str = str(target_dir)
 
-    for entry in file_entries:
-        name = entry.name
-        _, ext = os.path.splitext(name)
-        category = ext_index.get(ext.lower(), "Others")
+    try:
+        for entry in file_entries:
+            name = entry.name
+            _, ext = os.path.splitext(name)
+            category = ext_index.get(ext.lower(), "Others")
 
-        dest_folder = target_dir / category
-        existing_names = dest_names_cache.get(category)
-        if existing_names is None:
-            existing_names = _scan_dir_names(dest_folder)
-            dest_names_cache[category] = existing_names
+            dest_folder = os.path.join(target_str, category)
+            existing_names = dest_names_cache.get(category)
+            if existing_names is None:
+                existing_names = _scan_dir_names(Path(dest_folder))
+                dest_names_cache[category] = existing_names
 
-        dest_name = _resolve_unique_name(name, existing_names)
-        dest_rel = f"{category}/{dest_name}"
-        renamed_note = (
-            f" {theme.paint('(renamed)', theme.DIM)}" if dest_name != name else ""
-        )
+            dest_name = _resolve_unique_name(name, existing_names, dest_folder)
+            dest_rel = f"{category}/{dest_name}"
+            renamed_note = (
+                f" {theme.paint('(renamed)', theme.DIM)}" if dest_name != name else ""
+            )
 
-        if not dry_run:
-            if category not in created_dirs:
-                os.makedirs(dest_folder, exist_ok=True)
-                created_dirs.add(category)
-            _fast_move(entry.path, os.path.join(target_str, category, dest_name))
-            transactions.append({"original": name, "moved_to": dest_rel})
+            if not dry_run:
+                try:
+                    if not os.path.isdir(dest_folder):
+                        os.mkdir(dest_folder)
+                        created_dirs.add(dest_folder)
+                    _fast_move(entry.path, os.path.join(dest_folder, dest_name))
+                except OSError as exc:
+                    existing_names.discard(os.path.normcase(dest_name))
+                    skipped.append((name, exc.strerror or str(exc)))
+                    continue
+                transactions.append({"original": name, "moved_to": dest_rel})
 
-        counts_by_category[category] += 1
-        if not quiet:
-            styled_dest = f"{theme.category(category)}{theme.paint('/', theme.DIM)}{dest_name}"
-            if dry_run:
-                log_lines.append(f"  {dry_prefix} {name} {arrow} {styled_dest}{renamed_note}")
-            else:
-                log_lines.append(f"  {move_prefix} {name} {arrow} {styled_dest}{renamed_note}")
+            counts_by_category[category] += 1
+            if not quiet:
+                styled_dest = f"{theme.category(category)}{theme.paint('/', theme.DIM)}{dest_name}"
+                prefix = dry_prefix if dry_run else move_prefix
+                log_lines.append(f"  {prefix} {name} {arrow} {styled_dest}{renamed_note}")
+    finally:
+        # Record completed moves even if the run is interrupted, so --undo can revert them.
+        if transactions:
+            _append_history(target_dir, transactions)
 
-    if transactions and not dry_run:
-        history_file = target_dir / HISTORY_FILENAME
-        history_data: list[dict[str, object]] = []
-        if history_file.exists():
-            try:
-                loaded = json.loads(history_file.read_text(encoding="utf-8"))
-                if isinstance(loaded, list):
-                    history_data = loaded
-            except json.JSONDecodeError:
-                history_data = []
-
-        history_data.append(
-            {
-                "timestamp": datetime.now().isoformat(timespec="seconds"),
-                "moves": transactions,
-            }
-        )
-        history_file.write_text(json.dumps(history_data, indent=2), encoding="utf-8")
+    if skipped:
+        _remove_empty_dirs(created_dirs)
+        log_lines.append(_render_skipped_files(theme, skipped))
 
     elapsed = time.perf_counter() - start
-    moved_count = len(file_entries)
+    moved_count = counts_by_category.total()
 
     output_parts = [_render_banner(theme, "ORGANIZE", target_dir, dry_run)]
     if log_lines:
@@ -379,6 +461,7 @@ def organize_directory(
             action_label,
             dry_run,
             include_top_rule=bool(log_lines),
+            skipped=len(skipped),
         )
     )
     print("\n".join(output_parts))
@@ -392,8 +475,15 @@ def undo_last_operation(
     *,
     quiet: bool = False,
     use_color: bool | None = None,
+    skipped: list[tuple[str, str]] | None = None,
 ) -> int:
+    """Revert the latest batch and return how many files were restored.
+
+    Files that cannot be moved (e.g. open in another program) are left in place and
+    appended to ``skipped`` as ``(name, reason)`` pairs.
+    """
     _validate_directory(target_dir)
+    skipped = [] if skipped is None else skipped
 
     start = time.perf_counter()
     theme = _Theme(_should_use_color(use_color))
@@ -433,6 +523,7 @@ def undo_last_operation(
     counts_by_category: Counter[str] = Counter()
     log_lines: list[str] = []
     restored_count = 0
+    failed_moves: list[dict[str, str]] = []
 
     arrow = theme.paint("→", theme.DIM)
     dry_prefix = theme.badge("DRY-RUN", theme.BRIGHT_YELLOW)
@@ -455,17 +546,22 @@ def undo_last_operation(
             existing_names = _scan_dir_names(Path(restore_parent))
             dir_names_cache[restore_parent] = existing_names
 
-        restore_name = _resolve_unique_name(original_name, existing_names)
+        restore_name = _resolve_unique_name(original_name, existing_names, restore_parent)
         restore_path = os.path.join(restore_parent, restore_name)
 
         if not dry_run:
-            if restore_parent not in ensured_parents:
-                os.makedirs(restore_parent, exist_ok=True)
-                ensured_parents.add(restore_parent)
+            if not os.path.lexists(current_path):
+                existing_names.discard(os.path.normcase(restore_name))
+                continue
             try:
+                if restore_parent not in ensured_parents:
+                    os.makedirs(restore_parent, exist_ok=True)
+                    ensured_parents.add(restore_parent)
                 _fast_move(current_path, restore_path)
-            except FileNotFoundError:
-                existing_names.discard(restore_name)
+            except OSError as exc:
+                existing_names.discard(os.path.normcase(restore_name))
+                skipped.append((moved_to, exc.strerror or str(exc)))
+                failed_moves.append(record)
                 continue
             current_parent = os.path.dirname(current_path)
             if current_parent != target_str:
@@ -501,16 +597,19 @@ def undo_last_operation(
 
     if not dry_run:
         # Clean each touched category directory once in O(C) instead of scanning per file.
-        for parent_dir in touched_parents:
-            try:
-                os.rmdir(parent_dir)
-            except OSError:
-                pass
+        _remove_empty_dirs(touched_parents)
+
+        if failed_moves:
+            # Keep what could not be restored so a later --undo can retry it.
+            history_data.append({**last_batch, "moves": failed_moves[::-1]})
 
         if history_data:
             history_file.write_text(json.dumps(history_data, indent=2), encoding="utf-8")
         else:
             history_file.unlink()
+
+    if skipped:
+        log_lines.append(_render_skipped_files(theme, skipped))
 
     elapsed = time.perf_counter() - start
     output_parts = [_render_banner(theme, "UNDO", target_dir, dry_run)]
@@ -526,6 +625,7 @@ def undo_last_operation(
             action_label,
             dry_run,
             include_top_rule=bool(log_lines),
+            skipped=len(skipped),
         )
     )
     print("\n".join(output_parts))
@@ -603,9 +703,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    _make_stream_encodable(sys.stdout)
+    _make_stream_encodable(sys.stderr)
+
     parser = build_parser()
     args = parser.parse_args(argv)
     target = Path(args.path)
+    skipped: list[tuple[str, str]] = []
 
     try:
         if args.undo:
@@ -614,6 +718,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 dry_run=args.dry_run,
                 quiet=args.quiet,
                 use_color=args.use_color,
+                skipped=skipped,
             )
         else:
             categories = load_categories(args.config)
@@ -624,6 +729,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 include_hidden=args.include_hidden,
                 quiet=args.quiet,
                 use_color=args.use_color,
+                skipped=skipped,
             )
     except (ValueError, FileNotFoundError, OSError) as exc:
         theme = _Theme(_should_use_color(args.use_color, stream=sys.stderr))
@@ -631,7 +737,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"{prefix} {exc}", file=sys.stderr)
         return 1
 
-    return 0
+    return 1 if skipped else 0
 
 
 if __name__ == "__main__":

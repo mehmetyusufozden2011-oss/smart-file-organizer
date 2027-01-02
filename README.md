@@ -11,6 +11,7 @@ Dağınık klasörlerdeki (örneğin `Downloads` / İndirilenler) dosyaları uza
 - **`--dry-run` modu:** Dosyaları taşımadan veya geri almadan önce yapılacak işlemleri önizler.
 - **Geri alma (`--undo`):** Her düzenleme işlemini `.organizer_history.json` dosyasına kaydeder; son işlemi güvenle geri alabilir ve boşalan kategori klasörlerini temizler.
 - **Çakışma koruması:** Hedef konumda aynı isimde dosya varsa üzerine yazmaz; dosya adının sonuna `_1`, `_2` gibi numaralar ekler (hem düzenleme hem geri alma sırasında).
+- **Açık dosyalara dayanıklı:** Başka bir programda açık olduğu için taşınamayan dosyaları atlar ve nedeniyle birlikte listeler; diğer dosyalar taşınır ve geri alınabilir. Atlanan dosya varsa çıkış kodu `1` olur.
 - **Özel kategori yapılandırması (`--config`):** JSON dosyasıyla kendi klasör ve uzantı eşleştirmelerinizi tanımlayabilirsiniz.
 - **Güvenli varsayılanlar:** Gizli dosyalar (`--include-hidden` verilmedikçe), sembolik bağlantılar, alt klasörler ve `.organizer_history.json` geçmiş dosyası taşınmaz.
 
